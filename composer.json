@@ -1,0 +1,27 @@
+{
+    "name": "pixalink/laravel-socialite-pixalink",
+    "description": "Pixalink OAuth provider for Laravel Socialite.",
+    "type": "library",
+    "version": "1.0.0",
+    "license": "MIT",
+    "require": {
+        "php": "^8.2",
+        "illuminate/support": "^11.0|^12.0",
+        "laravel/socialite": "^5.26",
+        "socialiteproviders/manager": "^4.9"
+    },
+    "autoload": {
+        "psr-4": {
+            "Pixalink\\SocialitePixalink\\": "src/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Pixalink\\SocialitePixalink\\PixalinkSocialiteServiceProvider"
+            ]
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
