@@ -12,7 +12,7 @@ class PixalinkProvider extends AbstractProvider
 
     protected function getBaseUrl(): string
     {
-        return rtrim($this->getConfig('base_url', 'https://explore-uat.pixalink.io'), '/');
+        return rtrim($this->getConfig('base_url', 'https://pixalink.io'), '/');
     }
 
     protected function getAuthUrl($state): string
