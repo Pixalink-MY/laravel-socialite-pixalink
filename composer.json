@@ -2,7 +2,7 @@
     "name": "pixalink/laravel-socialite-pixalink",
     "description": "Pixalink OAuth provider for Laravel Socialite.",
     "type": "library",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "license": "MIT",
     "require": {
         "php": "^8.2",
