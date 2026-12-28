@@ -65,5 +65,6 @@ class PixalinkSessionTest extends TestCase
         $this->assertSame('login', config('pixalink-session.sign_in_route'));
         $this->assertNull(config('pixalink-session.guard'));
         $this->assertNull(config('pixalink-session.only_for'));
+        $this->assertNull(config('pixalink-session.check_as'));
     }
 }
