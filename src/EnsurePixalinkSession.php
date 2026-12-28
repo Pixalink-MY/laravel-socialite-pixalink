@@ -4,6 +4,7 @@ namespace Pixalink\SocialitePixalink;
 
 use Closure;
 use Illuminate\Auth\SessionGuard;
+use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Auth\Guard;
 use Illuminate\Contracts\Auth\StatefulGuard;
 use Illuminate\Contracts\Encryption\DecryptException;
@@ -16,6 +17,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\Response;
+use RuntimeException;
 use Throwable;
 
 /**
@@ -40,6 +42,9 @@ class EnsurePixalinkSession
     /** Container key of the onlyFor() callback; the container is per app, so this keeps no static state. */
     private const ONLY_FOR = 'pixalink-session.only-for';
 
+    /** Container key of the checkAs() callback. */
+    private const CHECK_AS = 'pixalink-session.check-as';
+
     private const CONFIRMED = 'confirmed';
 
     private const FAILED = 'failed';
@@ -58,12 +63,33 @@ class EnsurePixalinkSession
             : app()->instance(self::ONLY_FOR, $callback);
     }
 
+    /**
+     * Tells the check who is behind the session when it differs from the
+     * guard's user, such as staff impersonating another local user. The
+     * callback receives the guard's user and returns the person who signed
+     * in with Pixalink. Call it in a service provider's boot method.
+     *
+     * @param  (callable(\Illuminate\Contracts\Auth\Authenticatable): ?\Illuminate\Contracts\Auth\Authenticatable)|null  $callback
+     */
+    public static function checkAs(?callable $callback): void
+    {
+        $callback === null
+            ? app()->forgetInstance(self::CHECK_AS)
+            : app()->instance(self::CHECK_AS, $callback);
+    }
+
     public function handle(Request $request, Closure $next): Response
     {
         $guardName = PixalinkSession::guard();
         $guard = Auth::guard($guardName);
 
-        if ($this->isExcluded($request) || ! $guard->check() || ! $this->appliesTo($guard->user())) {
+        if ($this->isExcluded($request) || ! $guard->check()) {
+            return $next($request);
+        }
+
+        $person = $this->person($guard->user());
+
+        if ($person !== null && ! $this->appliesTo($person)) {
             return $next($request);
         }
 
@@ -72,23 +98,27 @@ class EnsurePixalinkSession
         $token = $this->token($record);
         $cacheKey = 'pixalink-session:'.hash('sha256', $session->getId());
 
+        if ($person === null) {
+            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::OTHER_ACCOUNT, $record, $cacheKey, null);
+        }
+
         // A request that ran alongside a sign-out may have saved the session again.
         if (is_string($ended = Cache::get("{$cacheKey}:ended"))) {
-            return $this->signOut($request, $guard, $guardName, $ended, $record, $cacheKey);
+            return $this->signOut($request, $guard, $guardName, $ended, $record, $cacheKey, $person);
         }
 
         if ($token === null) {
-            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::NO_RECORD, $record, $cacheKey);
+            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::NO_RECORD, $record, $cacheKey, $person);
         }
 
-        if (PixalinkSession::text($record['user']) !== PixalinkSession::text($guard->id())) {
-            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::OTHER_ACCOUNT, $record, $cacheKey);
+        if (PixalinkSession::text($record['user']) !== PixalinkSession::text($person->getAuthIdentifier())) {
+            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::OTHER_ACCOUNT, $record, $cacheKey, $person);
         }
 
         $now = now()->getTimestamp();
 
         if ($now - $record['signed_in_at'] > (int) config('pixalink-session.max_age', 43200)) {
-            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::TOO_OLD, $record, $cacheKey);
+            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::TOO_OLD, $record, $cacheKey, $person);
         }
 
         if ($now - $record['checked_at'] <= (int) config('pixalink-session.check_interval', 300)
@@ -106,11 +136,11 @@ class EnsurePixalinkSession
         }
 
         if ($answer !== self::FAILED) {
-            return $this->signOut($request, $guard, $guardName, $answer, $record, $cacheKey);
+            return $this->signOut($request, $guard, $guardName, $answer, $record, $cacheKey, $person);
         }
 
         if ($now - $record['checked_at'] > (int) config('pixalink-session.grace', 3600)) {
-            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::UNREACHABLE, $record, $cacheKey);
+            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::UNREACHABLE, $record, $cacheKey, $person);
         }
 
         $session->put(PixalinkSession::KEY, ['retry_at' => $now + self::RETRY_AFTER] + $record);
@@ -182,12 +212,12 @@ class EnsurePixalinkSession
         return self::CONFIRMED;
     }
 
-    private function signOut(Request $request, Guard $guard, string $guardName, string $reason, mixed $record, string $cacheKey): Response
+    private function signOut(Request $request, Guard $guard, string $guardName, string $reason, mixed $record, string $cacheKey, ?Authenticatable $person): Response
     {
         event(new PixalinkSessionEnded(
             $reason,
             $guardName,
-            $guard->id(),
+            $person?->getAuthIdentifier(),
             is_array($record) && is_string($record['id'] ?? null) ? $record['id'] : null,
         ));
 
@@ -197,7 +227,9 @@ class EnsurePixalinkSession
             // A remember cookie may have been copied: make it worthless everywhere,
             // including routes without this middleware. Other devices signed in
             // with that cookie have no record and would be signed out anyway.
-            if ($guard->viaRemember() && ($user = $guard->user()) !== null) {
+            // Only when the cookie is the person's own: an impersonated user's
+            // token is never touched.
+            if ($guard->viaRemember() && ($user = $guard->user()) !== null && $this->isSamePerson($user, $person)) {
                 $guard->getProvider()->updateRememberToken($user, Str::random(60));
             }
 
@@ -238,7 +270,42 @@ class EnsurePixalinkSession
         return false;
     }
 
-    private function appliesTo(mixed $user): bool
+    /**
+     * The person behind the session, or null when the checkAs hook gives
+     * none. A failing hook is reported without its message or data, so no
+     * personal data or token reaches the error report.
+     */
+    private function person(Authenticatable $user): ?Authenticatable
+    {
+        $hook = app()->bound(self::CHECK_AS) ? app(self::CHECK_AS) : config('pixalink-session.check_as');
+
+        if ($hook === null) {
+            return $user;
+        }
+
+        try {
+            $person = (is_string($hook) ? app($hook) : $hook)($user);
+        } catch (Throwable) {
+            $person = null;
+        }
+
+        if ($person instanceof Authenticatable) {
+            return $person;
+        }
+
+        report(new RuntimeException('The Pixalink session check_as hook did not return a user; the session was signed out.'));
+
+        return null;
+    }
+
+    private function isSamePerson(Authenticatable $user, ?Authenticatable $person): bool
+    {
+        return $person !== null
+            && $user::class === $person::class
+            && PixalinkSession::text($user->getAuthIdentifier()) === PixalinkSession::text($person->getAuthIdentifier());
+    }
+
+    private function appliesTo(Authenticatable $user): bool
     {
         if (app()->bound(self::ONLY_FOR)) {
             return (bool) app(self::ONLY_FOR)($user);

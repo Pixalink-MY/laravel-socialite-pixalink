@@ -579,6 +579,169 @@ class EnsurePixalinkSessionTest extends TestCase
         $this->assertStringNotContainsString(self::TOKEN, (string) $response->baseResponse);
         Exceptions::assertNothingReported();
     }
+
+    private function admin(): TestUser
+    {
+        return TestUser::query()->create(['name' => 'Admin', 'email' => 'admin@example.com', 'password' => 'x']);
+    }
+
+    /**
+     * Staff switch to another local user by swapping the id in the session,
+     * without a Login event, as impersonation packages do.
+     */
+    private function impersonate(TestUser $impersonator, TestUser $target): void
+    {
+        $store = $this->app['session.store'];
+        $store->put(Auth::guard('web')->getName(), $target->id);
+        $store->put('impersonator_id', $impersonator->id);
+        $store->save();
+    }
+
+    private function checkAsImpersonator(): void
+    {
+        EnsurePixalinkSession::checkAs(fn (TestUser $user) => session()->has('impersonator_id')
+            ? TestUser::query()->find(session('impersonator_id'))
+            : $user);
+    }
+
+    #[Test]
+    public function without_check_as_an_impersonated_user_does_not_match_the_record(): void
+    {
+        $admin = $this->signIn();
+        $this->impersonate($admin, TestUser::query()->create(['name' => 'Ben', 'email' => 'ben@example.com', 'password' => 'x']));
+
+        $this->get('/dashboard')->assertRedirect('http://localhost/login');
+
+        $this->assertSignedOutWith(PixalinkSessionEnded::OTHER_ACCOUNT);
+    }
+
+    #[Test]
+    public function check_as_compares_the_person_behind_the_session_with_the_record(): void
+    {
+        $this->checkAsImpersonator();
+        $admin = $this->signIn();
+        $target = TestUser::query()->create(['name' => 'Ben', 'email' => 'ben@example.com', 'password' => 'x']);
+        $this->impersonate($admin, $target);
+
+        $this->travel(301)->seconds();
+        $this->get('/dashboard')->assertOk();
+
+        $this->assertAuthenticatedAs($target);
+        $this->assertSame(1, $this->calls);
+        Event::assertNotDispatched(PixalinkSessionEnded::class);
+    }
+
+    #[Test]
+    public function only_for_gets_the_person_behind_the_session(): void
+    {
+        $this->checkAsImpersonator();
+        EnsurePixalinkSession::onlyFor(fn (TestUser $user) => $user->email !== 'local@example.com');
+        $admin = $this->signIn();
+        $this->impersonate($admin, TestUser::query()->create(['name' => 'Local', 'email' => 'local@example.com', 'password' => 'x']));
+        $this->pixalinkAnswers(Http::response([], 401));
+
+        $this->travel(301)->seconds();
+        $this->get('/dashboard')->assertRedirect('http://localhost/login');
+
+        $this->assertSignedOutWith(PixalinkSessionEnded::REFUSED);
+    }
+
+    #[Test]
+    public function the_event_names_the_person_behind_the_session(): void
+    {
+        $this->checkAsImpersonator();
+        $admin = $this->signIn();
+        $this->impersonate($admin, TestUser::query()->create(['name' => 'Ben', 'email' => 'ben@example.com', 'password' => 'x']));
+        $this->pixalinkAnswers(Http::response([], 401));
+
+        $this->travel(301)->seconds();
+        $this->get('/dashboard');
+
+        Event::assertDispatched(PixalinkSessionEnded::class, fn (PixalinkSessionEnded $event) => $event->userId === $admin->id
+            && $event->reason === PixalinkSessionEnded::REFUSED);
+    }
+
+    #[Test]
+    public function signing_out_while_impersonating_ends_the_whole_session(): void
+    {
+        $this->checkAsImpersonator();
+        $admin = $this->signIn();
+        $this->impersonate($admin, TestUser::query()->create(['name' => 'Ben', 'email' => 'ben@example.com', 'password' => 'x']));
+        $store = $this->app['session.store'];
+        $oldId = $store->getId();
+        $this->pixalinkAnswers(Http::response([], 401));
+
+        $this->travel(301)->seconds();
+        $this->get('/dashboard')->assertRedirect('http://localhost/login');
+
+        $this->assertGuest();
+        $this->assertNotSame($oldId, $store->getId());
+        $this->assertNull($store->get('impersonator_id'));
+        $this->assertNull($store->get('pixalink_session'));
+        $this->get('/whoami')->assertSee('guest');
+    }
+
+    #[Test]
+    public function the_remember_token_of_an_impersonated_user_is_never_touched(): void
+    {
+        $admin = $this->admin();
+        $admin->forceFill(['remember_token' => 'admin-token'])->save();
+        $target = $this->createUser();
+        $target->forceFill(['remember_token' => 'target-token'])->save();
+        EnsurePixalinkSession::checkAs(fn () => TestUser::query()->find($admin->id));
+        $cookie = Auth::guard('web')->getRecallerName();
+
+        $this->withCookie($cookie, $target->id.'|target-token|'.$target->getAuthPassword())
+            ->get('/dashboard')
+            ->assertRedirect('http://localhost/login');
+
+        $this->assertSignedOutWith(PixalinkSessionEnded::NO_RECORD);
+        $this->assertSame('target-token', $target->fresh()->remember_token);
+        $this->assertSame('admin-token', $admin->fresh()->remember_token);
+    }
+
+    /**
+     * @return array<string, array{0: callable}>
+     */
+    public static function brokenCheckAs(): array
+    {
+        return [
+            'returns null' => [fn () => null],
+            'throws' => [fn () => throw new \RuntimeException('lookup failed for aisha@example.com')],
+            'returns no user' => [fn () => 'admin'],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('brokenCheckAs')]
+    public function a_check_as_without_a_person_signs_out_and_reports_without_data(callable $hook): void
+    {
+        Exceptions::fake();
+        $this->signIn();
+        EnsurePixalinkSession::checkAs($hook);
+
+        $this->get('/dashboard')->assertRedirect('http://localhost/login');
+
+        $this->assertSignedOutWith(PixalinkSessionEnded::OTHER_ACCOUNT);
+        Event::assertDispatched(PixalinkSessionEnded::class, fn (PixalinkSessionEnded $event) => $event->userId === null);
+        Exceptions::assertReportedCount(1);
+        Exceptions::assertReported(fn (\RuntimeException $e) => $e->getPrevious() === null
+            && ! str_contains($e->getMessage(), 'aisha@example.com')
+            && ! str_contains(serialize(get_object_vars($e)), self::TOKEN));
+        $this->assertSame(0, $this->calls);
+    }
+
+    #[Test]
+    public function check_as_can_be_a_class_in_config(): void
+    {
+        config(['pixalink-session.check_as' => CheckAsImpersonator::class]);
+        $admin = $this->signIn();
+        $this->impersonate($admin, TestUser::query()->create(['name' => 'Ben', 'email' => 'ben@example.com', 'password' => 'x']));
+
+        $this->get('/dashboard')->assertOk();
+
+        $this->assertStillSignedIn();
+    }
 }
 
 class OnlyPixalinkPeople
@@ -586,5 +749,13 @@ class OnlyPixalinkPeople
     public function __invoke(TestUser $user): bool
     {
         return $user->email !== 'local@example.com';
+    }
+}
+
+class CheckAsImpersonator
+{
+    public function __invoke(TestUser $user): ?TestUser
+    {
+        return session()->has('impersonator_id') ? TestUser::query()->find(session('impersonator_id')) : $user;
     }
 }
