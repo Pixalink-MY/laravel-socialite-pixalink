@@ -42,4 +42,12 @@ return [
     */
     'only_for' => null,
 
+    /*
+    | An invokable class that receives the guard's user and returns the person
+    | behind the session, such as the staff member who impersonates that
+    | user. null uses the guard's user. Returning null or throwing signs the
+    | session out. EnsurePixalinkSession::checkAs() takes precedence.
+    */
+    'check_as' => null,
+
 ];

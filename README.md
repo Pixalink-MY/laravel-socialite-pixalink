@@ -132,6 +132,7 @@ php artisan vendor:publish --tag=pixalink-session-config
 | `sign_in_route` | `login` | Route name or path that signed-out page requests go to. It is never checked. In a Filament-only app, use the panel's login route, such as `filament.admin.auth.login`. |
 | `except` | `[]` | Route names or paths that are never checked. Add the OAuth callback route here. |
 | `only_for` | `null` | Invokable class that decides for whom the check applies. |
+| `check_as` | `null` | Invokable class that returns the person behind the session, for impersonation. |
 
 The numbers and the sign-in route can also be set with `PIXALINK_SESSION_CHECK_INTERVAL`, `PIXALINK_SESSION_MAX_AGE`, `PIXALINK_SESSION_GRACE`, `PIXALINK_SESSION_SIGN_IN_ROUTE` and `PIXALINK_SESSION_GUARD`.
 
@@ -160,6 +161,28 @@ class SignsInWithPixalink
     }
 }
 ```
+
+### Impersonation
+
+Some apps let staff act as another local user by swapping the user id in the session, without a `Login` event. The check then sees a user whose id does not match the sign-in record and signs the session out. To check the person behind the session instead, tell the middleware who that is, in a service provider's `boot` method:
+
+```php
+use Pixalink\SocialitePixalink\EnsurePixalinkSession;
+
+EnsurePixalinkSession::checkAs(fn (User $user) => session()->has('impersonator_id')
+    ? User::find(session('impersonator_id'))
+    : $user);
+```
+
+Or name an invokable class in the config, which also works with `config:cache`:
+
+```php
+'check_as' => App\Auth\PersonBehindSession::class,
+```
+
+The callback receives the guard's user and returns the person who signed in with Pixalink. By default that is the guard's user. The returned person is used for `onlyFor` / `only_for`, for the comparison with the sign-in record, and as `userId` in `PixalinkSessionEnded`. A remember token is replaced on sign-out only when the guard's user is that person, so an impersonated user's token is never touched.
+
+When the callback returns `null` or something that is not a user, or throws, the session is signed out with `other_account`, and a `RuntimeException` without the original message or data is reported. Signing out while impersonating ends the whole session, including the impersonation.
 
 ### Audit log
 
