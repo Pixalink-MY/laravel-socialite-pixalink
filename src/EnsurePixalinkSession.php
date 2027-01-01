@@ -81,6 +81,13 @@ class EnsurePixalinkSession
             return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::NO_RECORD, $record, $cacheKey);
         }
 
+        $loggedOutAt = Cache::get('pixalink-oidc:sub:'.sha1((string) ($record['id'] ?? '')));
+
+        if (is_int($loggedOutAt) && ($record['signed_in_at'] ?? 0) <= $loggedOutAt
+            || is_string($record['sid'] ?? null) && Cache::has('pixalink-oidc:sid:'.sha1($record['sid']))) {
+            return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::BACK_CHANNEL_LOGOUT, $record, $cacheKey);
+        }
+
         if (PixalinkSession::text($record['user']) !== PixalinkSession::text($guard->id())) {
             return $this->signOut($request, $guard, $guardName, PixalinkSessionEnded::OTHER_ACCOUNT, $record, $cacheKey);
         }

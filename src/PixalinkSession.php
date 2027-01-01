@@ -31,6 +31,7 @@ class PixalinkSession
         $session->put(self::KEY, [
             'id' => (string) $user->getId(),
             'organisation_id' => self::text($raw['organisation_id'] ?? null),
+            'sid' => is_string($raw['oidc_sid'] ?? null) ? $raw['oidc_sid'] : null,
             'user' => Auth::guard(self::guard())->id(),
             'signed_in_at' => $now,
             'checked_at' => $now,

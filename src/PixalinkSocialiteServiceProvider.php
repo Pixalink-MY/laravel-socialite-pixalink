@@ -4,6 +4,8 @@ namespace Pixalink\SocialitePixalink;
 
 use Illuminate\Auth\Events\Login;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Route;
+use Pixalink\SocialitePixalink\Http\BackChannelLogoutController;
 use Illuminate\Support\ServiceProvider;
 use SocialiteProviders\Manager\SocialiteWasCalled;
 
@@ -22,5 +24,11 @@ class PixalinkSocialiteServiceProvider extends ServiceProvider
 
         Event::listen(SocialiteWasCalled::class, PixalinkExtendSocialite::class);
         Event::listen(Login::class, [PixalinkSession::class, 'forgetEarlierSignIn']);
+
+        if (config('pixalink-session.oidc.backchannel_logout', false) && ! $this->app->routesAreCached()) {
+            Route::post(config('pixalink-session.oidc.backchannel_path', 'pixalink/oidc/backchannel-logout'), BackChannelLogoutController::class)
+                ->middleware('throttle:'.config('pixalink-session.oidc.backchannel_rate_limit', '60,1'))
+                ->name('pixalink.oidc.backchannel-logout');
+        }
     }
 }
