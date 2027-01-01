@@ -36,8 +36,15 @@ class BackChannelLogoutController
             return $this->respond(['error' => 'invalid_request'], 400);
         }
 
+        // Markers outlive the longest sign-in, so EnsurePixalinkSession ends matching sessions.
+        $markerTtl = max($ttl, (int) config('pixalink-session.max_age', 43200));
+
         if (isset($claims['sid'])) {
-            Cache::put('pixalink-oidc:sid:'.sha1($claims['sid']), $claims['jti'], $ttl);
+            Cache::put('pixalink-oidc:sid:'.sha1($claims['sid']), $claims['jti'], $markerTtl);
+        }
+
+        if (isset($claims['sub'])) {
+            Cache::put('pixalink-oidc:sub:'.sha1($claims['sub']), time(), $markerTtl);
         }
 
         event(new PixalinkSessionEnded(

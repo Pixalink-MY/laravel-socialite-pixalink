@@ -112,6 +112,10 @@ class PixalinkProvider extends AbstractProvider
             throw new InvalidTokenException('ID token subject does not match the signed-in user.');
         }
 
+        if (is_string($sid = $this->idTokenClaims['sid'] ?? null)) {
+            $user['oidc_sid'] = $sid;
+        }
+
         return (new User)->setRaw($user)->map([
             'id'              => $user['id'],
             'name'            => $user['name'],

@@ -197,6 +197,7 @@ Set these keys in the host app (each maps to `config/pixalink-session.php`, key 
 | `PIXALINK_OIDC_JWKS_TTL` | `3600` | Seconds the discovery document and signing keys are cached. |
 | `PIXALINK_OIDC_BACKCHANNEL_PATH` | `pixalink/oidc/backchannel-logout` | Path of the logout route. |
 | `PIXALINK_OIDC_BACKCHANNEL_RATE_LIMIT` | `60,1` | Requests and minutes for the route's throttle. |
+| `PIXALINK_OIDC_LOGOUT_MAX_AGE` | `300` | Seconds a logout token's `iat` may differ from the clock. |
 | `PIXALINK_OIDC_JTI_TTL` | `3600` | Seconds a logout token id is remembered to refuse replays. |
 
 The OAuth client id in `services.pixalink.client_id` is the audience the tokens must carry.
@@ -218,7 +219,7 @@ the client: `POST /pixalink/oidc/backchannel-logout`. The route has no CSRF chec
 A valid logout token fires `PixalinkSessionEnded` with reason `PixalinkSessionEnded::BACK_CHANNEL_LOGOUT`,
 `pixalinkId` set to the token's `sub` and `sid` to its session id. A replayed or invalid token gets a 400.
 
-The package cannot know how your app stores sessions, so listen to the event and end them:
+Sessions that use `EnsurePixalinkSession` are signed out on their next request (the event fires with the same reason). Sign-ins made after the logout are not affected. For sessions outside that middleware, listen to the event and end them:
 
 ```php
 Event::listen(PixalinkSessionEnded::class, function (PixalinkSessionEnded $event) {
