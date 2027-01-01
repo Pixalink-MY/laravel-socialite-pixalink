@@ -179,6 +179,58 @@ Event::listen(function (PixalinkSessionEnded $event) {
 });
 ```
 
+## OpenID Connect and back-channel logout
+
+The provider can sign people in with OpenID Connect and end their sessions when
+the identity provider sends a back-channel logout. Everything is off by default;
+with the flags off, behaviour does not change.
+
+Set these keys in the host app (each maps to `config/pixalink-session.php`, key `oidc`):
+
+| Env key | Default | Effect |
+| --- | --- | --- |
+| `PIXALINK_OIDC_ENABLED` | `false` | Request scopes `openid email profile`, send a nonce, and refuse the sign-in unless the ID token passes every check. |
+| `PIXALINK_OIDC_PKCE` | `false` | Use PKCE (S256) on the authorize request. Needs `PIXALINK_OIDC_ENABLED`. |
+| `PIXALINK_OIDC_BACKCHANNEL_LOGOUT` | `false` | Register the back-channel logout route. |
+| `PIXALINK_OIDC_ISSUER` | `services.pixalink.base_url` | Issuer the tokens must carry. |
+| `PIXALINK_OIDC_LEEWAY` | `30` | Seconds of clock skew allowed for `exp` and `iat`. |
+| `PIXALINK_OIDC_JWKS_TTL` | `3600` | Seconds the discovery document and signing keys are cached. |
+| `PIXALINK_OIDC_BACKCHANNEL_PATH` | `pixalink/oidc/backchannel-logout` | Path of the logout route. |
+| `PIXALINK_OIDC_BACKCHANNEL_RATE_LIMIT` | `60,1` | Requests and minutes for the route's throttle. |
+| `PIXALINK_OIDC_JTI_TTL` | `3600` | Seconds a logout token id is remembered to refuse replays. |
+
+The OAuth client id in `services.pixalink.client_id` is the audience the tokens must carry.
+The app's cache store remembers used logout token ids, so use a store shared by all servers.
+
+### ID token checks
+
+With OIDC on, `user()` fetches `{issuer}/.well-known/openid-configuration`, caches the key set
+(and refetches it once for an unknown `kid`), and throws
+`Pixalink\SocialitePixalink\Oidc\InvalidTokenException` unless the ID token has a valid RS256
+signature, the right `iss` and `aud`, a current `exp` and `iat`, and the nonce of this sign-in,
+and its `sub` is the user that `/api/user` returns. Catch the exception in the callback and send the
+person back to the sign-in page.
+
+### Back-channel logout
+
+Enable the flag, then register this URL (with your app's host) as the back-channel logout URI of
+the client: `POST /pixalink/oidc/backchannel-logout`. The route has no CSRF check and is rate limited.
+A valid logout token fires `PixalinkSessionEnded` with reason `PixalinkSessionEnded::BACK_CHANNEL_LOGOUT`,
+`pixalinkId` set to the token's `sub` and `sid` to its session id. A replayed or invalid token gets a 400.
+
+The package cannot know how your app stores sessions, so listen to the event and end them:
+
+```php
+Event::listen(PixalinkSessionEnded::class, function (PixalinkSessionEnded $event) {
+    if ($event->reason !== PixalinkSessionEnded::BACK_CHANNEL_LOGOUT) {
+        return;
+    }
+
+    // Example for the database session driver: delete the sessions of the user
+    // whose Pixalink id is $event->pixalinkId, then clear their remember token.
+});
+```
+
 ## Testing
 
 ```bash

@@ -23,10 +23,14 @@ class PixalinkSessionEnded
     /** Pixalink could not confirm the sign-in for longer than the grace time. */
     public const UNREACHABLE = 'unreachable';
 
+    /** Pixalink sent a back-channel logout token for the person. */
+    public const BACK_CHANNEL_LOGOUT = 'back_channel_logout';
+
     public function __construct(
         public readonly string $reason,
         public readonly string $guard,
         public readonly int|string|null $userId,
         public readonly ?string $pixalinkId,
+        public readonly ?string $sid = null,
     ) {}
 }
