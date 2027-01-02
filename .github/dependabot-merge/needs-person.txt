@@ -1,0 +1,18 @@
+# Packages a person must review before they merge, even for a patch or minor bump.
+# One shell glob per line, matched against the lower-cased dependency name. This is the only list.
+# Major bumps never auto-merge for any package (laravel/framework included); that rule is in decide.sh.
+laravel/framework
+laravel/passport
+laravel/socialite
+laravel/cashier*
+lcobucci/jwt
+firebase/php-jwt
+web-auth/*
+spomky-labs/*
+stripe/*
+saloonphp/*
+*oauth*
+*jwt*
+*webauthn*
+*payment*
+*stripe*
