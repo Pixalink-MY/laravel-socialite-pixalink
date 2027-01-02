@@ -1,0 +1,148 @@
+name: Dependabot merge
+
+# Merges a Dependabot PR only when the gate in .github/dependabot-merge/decide.sh passes
+# (all checks green, patch/minor only, no needs-a-person package, dependency files only).
+# Otherwise it labels the PR "needs-person" and says why. Rules and the stop switch:
+# .github/README.md. Stop everything: set the repository variable DEPENDABOT_AUTOMERGE to "off".
+#
+# Two triggers because dependabot/fetch-metadata only runs on pull_request events:
+#   metadata  pull_request_target: reads the PR title/body through fetch-metadata (no checkout,
+#             no PR code, read-only token) and stores the result as an artifact.
+#   merge     workflow_run (CI finished) and an hourly sweep: rebuilds the decision from the
+#             artifact, the PR files and the head commit's checks, then merges or labels.
+# workflow_run and schedule only run from the default branch copy of this file.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ['Tests']
+    types: [completed]
+  schedule:
+    - cron: '17 * * * *'
+
+permissions: {}
+
+env:
+  CI_NAME: 'Tests'
+  # true when a merge to the default branch deploys: merge only Mon-Thu 09:00-17:00 MYT.
+  WINDOW: 'false'
+
+jobs:
+  metadata:
+    if: >-
+      github.event_name == 'pull_request_target'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && vars.DEPENDABOT_AUTOMERGE != 'off'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    concurrency:
+      group: dependabot-metadata-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Store metadata
+        env:
+          DEPS: ${{ steps.metadata.outputs.updated-dependencies-json }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir meta
+          printf '%s' "$DEPS" > meta/deps.json
+          printf '%s' "$SHA" > meta/sha.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependabot-meta-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: meta
+          retention-days: 14
+
+  merge:
+    if: >-
+      vars.DEPENDABOT_AUTOMERGE != 'off'
+      && (github.event_name == 'schedule'
+        || (github.event_name == 'workflow_run'
+          && github.event.workflow_run.event == 'pull_request'
+          && startsWith(github.event.workflow_run.head_branch, 'dependabot/')))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # merge
+      pull-requests: write   # label, comment
+      checks: read
+      statuses: read
+      actions: read          # artifacts, workflow runs
+    concurrency:
+      group: dependabot-merge
+      cancel-in-progress: false
+    steps:
+      # Default branch only: the gate script and the needs-a-person list are never taken from a PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/dependabot-merge
+          persist-credentials: false
+      - name: Gate and merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT: ${{ github.event_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -uo pipefail
+          if [ "$EVENT" = schedule ]; then
+            prs=$(gh pr list -R "$REPO" --author 'app/dependabot' --base "$DEFAULT_BRANCH" --state open --json number --jq '.[].number')
+          else
+            prs=$(gh pr list -R "$REPO" --head "$HEAD_BRANCH" --base "$DEFAULT_BRANCH" --state open --json number --jq '.[].number')
+          fi
+          for pr in $prs; do
+            echo "::group::PR #$pr"
+            d=$(mktemp -d)
+            info=$(gh api "repos/$REPO/pulls/$pr")
+            sha=$(jq -r .head.sha <<<"$info")
+            if [ "$(jq -r .user.login <<<"$info")" != 'dependabot[bot]' ] || [ "$(jq -r .draft <<<"$info")" = true ] \
+              || [ "$(jq -r .head.repo.full_name <<<"$info")" != "$REPO" ]; then
+              echo "not a Dependabot PR from this repository, skipped"; echo "::endgroup::"; continue
+            fi
+
+            # metadata artifact for exactly this head commit
+            name="dependabot-meta-$pr-$sha"
+            run_id=$(gh api "repos/$REPO/actions/artifacts?name=$name" --jq '[.artifacts[]|select(.expired==false)][0].workflow_run.id // empty')
+            if [ -z "$run_id" ] || ! gh run download "$run_id" -R "$REPO" -n "$name" -D "$d/meta" >/dev/null 2>&1 \
+              || [ "$(cat "$d/meta/sha.txt")" != "$sha" ]; then
+              echo "wait: no metadata for $sha yet"; echo "::endgroup::"; continue
+            fi
+            cp "$d/meta/deps.json" "$d/deps.json"
+
+            gh api --paginate "repos/$REPO/pulls/$pr/files" --jq '.[]|.filename,(.previous_filename // empty)' > "$d/files.txt"
+            gh api --paginate "repos/$REPO/commits/$sha/check-runs" --jq '.check_runs[]|{name,status,conclusion}' | jq -s . > "$d/checks.json"
+            gh api --paginate "repos/$REPO/commits/$sha/statuses" --jq '.[]|{context,state,updated_at}' \
+              | jq -s 'group_by(.context)|map(sort_by(.updated_at)|last)' > "$d/statuses.json"
+            gh api "repos/$REPO/actions/runs?head_sha=$sha&event=pull_request&per_page=100" \
+              | jq -r --arg n "$CI_NAME" '[.workflow_runs[]|select(.name==$n)]|sort_by(.created_at)|last|if .==null then "none" elif .status!="completed" then .status else .conclusion end' > "$d/ci.txt"
+
+            verdict=$(bash .github/dependabot-merge/decide.sh "$d" .github/dependabot-merge/needs-person.txt)
+            echo "$verdict"
+            case "$verdict" in
+              merge)
+                if gh pr merge "$pr" -R "$REPO" --merge --match-head-commit "$sha"; then
+                  gh pr edit "$pr" -R "$REPO" --remove-label needs-person >/dev/null 2>&1 || true
+                else
+                  echo "::warning::merge of #$pr refused (head moved, conflict or branch rule)"
+                fi ;;
+              needs-person:*)
+                marker="<!-- dependabot-merge:$sha -->"
+                gh label create needs-person -R "$REPO" --color D93F0B --description "Dependabot PR a person must review" >/dev/null 2>&1 || true
+                gh pr edit "$pr" -R "$REPO" --add-label needs-person >/dev/null
+                if ! gh api "repos/$REPO/issues/$pr/comments" --paginate --jq '.[].body' | grep -qF "$marker"; then
+                  gh pr comment "$pr" -R "$REPO" --body "$marker
+          [dependabot-merge] Not merged automatically: ${verdict#needs-person: }. A person needs to look at this PR." >/dev/null
+                fi ;;
+              wait:*) ;;
+            esac
+            echo "::endgroup::"
+          done
